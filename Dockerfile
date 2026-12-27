@@ -101,7 +101,24 @@ COPY entrypoint.sh ./entrypoint.sh
 # Runtime patch layer. Baked into the image (not left to the container's writable
 # overlay, which is wiped on every redeploy) so it survives deploys. It is
 # auto-imported because /opt/hermes-railway is first on PYTHONPATH.
-COPY overlay/sitecustomize.py /opt/hermes-railway/sitecustomize.py
+#
+# The manifest assert (2026-12-26): overlay/MANIFEST.sha256 declares the one
+# fingerprint this layer is allowed to ship. A rebuilt image used to install
+# whatever `overlay/` happened to contain — on 2026-12-26 the repo copy was two
+# days behind the volume copy and was missing the PATH sanity guard entirely,
+# with nothing reporting it. Failing HERE, at build time, turns that silent
+# revert into a failed deploy: the running container is untouched and the old
+# image keeps serving. Never move this check into entrypoint.sh — a mismatch at
+# boot is an outage on restart, not a rejected build.
+#
+# When you intentionally change the patch layer: update sitecustomize.py AND
+# regenerate the manifest in the same commit
+#   sha256sum sitecustomize.py > MANIFEST.sha256   # then prefix the two spaces
+COPY overlay /tmp/overlay
+RUN cd /tmp/overlay \
+ && sha256sum -c MANIFEST.sha256 \
+ && cp sitecustomize.py /opt/hermes-railway/sitecustomize.py \
+ && rm -rf /tmp/overlay
 
 # Owned by `hermes` so `git fetch`/`hermes update` from the Web TUI do not trip
 # "detected dubious ownership" (repos owned by root, commands run as hermes).

@@ -30,8 +30,42 @@ behavior), and uses lazy import so it is cheap in short-lived processes.
 BUZZ WS-WEDGE PATCH (added 2026-09-11) — see section below for rationale.
 """
 from __future__ import annotations
+import os
 import re
 import sys
+
+# =============================================================================
+# PATH SANITY GUARD (added 2026-11-23)
+# =============================================================================
+# A managed .env can carry a templated PATH that never got expanded — e.g.
+# ``PATH=/opt/hermes/.local/bin:$PATH`` written literally into /data/.env. That
+# value overrides the real PATH for every process that loads the file, leaving
+# subprocesses unable to resolve ordinary system binaries (dirname, mkdir, grep)
+# and breaking no_agent cron scripts. Repair a literal unexpanded ``$PATH`` /
+# ``${PATH}`` token here, and re-add the system dirs when they are missing. This
+# runs for every Python process that imports sitecustomize, so a bad .env cannot
+# silently poison a child's PATH again. Idempotent; a no-op on a healthy PATH.
+_SANE_PATH_DIRS = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
+
+
+def _repair_broken_path() -> None:
+    try:
+        path = os.environ.get("PATH")
+        if not path:
+            return
+        if "$PATH" not in path and "${PATH}" not in path:
+            return
+        parts = [p for p in path.split(os.pathsep)
+                 if p and "$PATH" not in p and "${PATH}" not in p]
+        for d in _SANE_PATH_DIRS:
+            if d not in parts:
+                parts.append(d)
+        os.environ["PATH"] = os.pathsep.join(parts)
+    except Exception:
+        pass
+
+
+_repair_broken_path()
 
 # A lookalike-TLD finding is benign only when the flagged *host* genuinely ends
 # in the ``.app`` / ``.run`` gTLD. Matching the raw finding text was wrong twice
@@ -1161,7 +1195,7 @@ if not _is_managed_worker():
 # WEBUI OPENROUTER DROPDOWN MODEL EXTENSION (2026-10-10)
 # =============================================================================
 # Symptom: switching model.default to a model that isn't in the WebUI's
-# hardcoded `_FALLBACK_MODELS` list (e.g. `deepseek/deepseek-v4.1-flash`) shows
+# hardcoded `_FALLBACK_MODELS` list (e.g. `deepseek/deepseek-v4.1-flash-1017`) shows
 # the OLD model in the WebUI dropdown, so a fresh session can't select the new
 # one even though config.yaml + CLI resolve it correctly. This is a known
 # "false positive" class: the WebUI's OpenRouter dropdown is served from the
@@ -1184,7 +1218,7 @@ if not _is_managed_worker():
 # =============================================================================
 
 _WEBUI_EXTRA_FALLBACK_MODELS = [
-    {"provider": "OpenRouter", "id": "deepseek/deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash"},
+    {"provider": "OpenRouter", "id": "deepseek/deepseek-v4.1-flash-1017", "label": "DeepSeek V4.1 Flash 1017"},
 ]
 
 
@@ -1728,5 +1762,35 @@ def _spawn_cleankore_wa_supervisor() -> None:
 
 try:
     _spawn_cleankore_wa_supervisor()
+except Exception:
+    pass
+
+
+# =============================================================================
+# PATH GUARD — POST-DOTENV INSTALL (added 2026-11-23)
+# =============================================================================
+# The top-of-file guard runs before .env is applied. A .env PATH value is
+# loaded later (sometimes during this module's own imports), so repair PATH
+# again here — after every import this file triggers — and wrap the dotenv
+# loader so each later reload repairs it too. This is what makes a templated
+# ``$PATH`` in a .env harmless instead of a boot-wide breakage.
+def _install_path_guard() -> None:
+    try:
+        import hermes_cli.env_loader as _el
+        _orig = getattr(_el, "load_hermes_dotenv", None)
+        if _orig is not None and not getattr(_orig, "_hermes_path_guarded", False):
+            def _guarded(*a, **kw):
+                _r = _orig(*a, **kw)
+                _repair_broken_path()
+                return _r
+            _guarded._hermes_path_guarded = True
+            _el.load_hermes_dotenv = _guarded
+    except Exception:
+        pass
+    _repair_broken_path()
+
+
+try:
+    _install_path_guard()
 except Exception:
     pass
