@@ -403,11 +403,27 @@ start_webui_watchdog() {
   done
 }
 
+# The community WebUI holds 127.0.0.1:9120 (HERMES_WEBUI_PORT), which is exactly the
+# port the official first-party Webapp binds (`webapp.port` default 9120). Swapping
+# the front-end therefore needs this process gone — and it must be gone for GOOD:
+# the watchdog below respawns it within 2 s of any kill, so `pkill` alone can never
+# free the port. Set HERMES_WEBUI_ENABLED=0 as a service variable to retire it; the
+# default (1) keeps today's behaviour exactly.
+WEBUI_ENABLED="${HERMES_WEBUI_ENABLED:-1}"
+
 if [ "$(id -u)" = "0" ]; then
   chown -R hermes:hermes "${HERMES_HOME}" /opt/hermes-railway 2>/dev/null || true
-  start_webui_watchdog hermes &
+  if [ "${WEBUI_ENABLED}" = "1" ]; then
+    start_webui_watchdog hermes &
+  else
+    echo "[entrypoint] HERMES_WEBUI_ENABLED=0 — community WebUI NOT started; port ${HERMES_WEBUI_PORT} left free"
+  fi
   exec gosu hermes "${HERMES_PY}" -m uvicorn admin.app:app --host 0.0.0.0 --port "${PORT}"
 fi
 
-start_webui_watchdog "" &
+if [ "${WEBUI_ENABLED}" = "1" ]; then
+  start_webui_watchdog "" &
+else
+  echo "[entrypoint] HERMES_WEBUI_ENABLED=0 — community WebUI NOT started; port ${HERMES_WEBUI_PORT} left free"
+fi
 exec "${HERMES_PY}" -m uvicorn admin.app:app --host 0.0.0.0 --port "${PORT}"
