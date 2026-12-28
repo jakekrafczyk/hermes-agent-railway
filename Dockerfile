@@ -90,6 +90,18 @@ RUN git init . && \
 RUN uv pip install --python /opt/hermes/.venv/bin/python --no-cache-dir \
   ptyprocess httpx websockets starlette uvicorn
 
+# Bake the Webapp bundle (verified required 2026-12-27). `apps/desktop/dist-webapp`
+# is gitignored and lands in /opt, so it is container-local: without this step a
+# redeploy leaves the gateway reporting "The Webapp is not built" and nothing
+# rebuilds it automatically (the listener serves a bundle the moment it appears,
+# but never builds one). 45 MB of static assets is the price of the Webapp
+# surviving a deploy. HERMES_HOME is redirected so the build cannot write into
+# the real /data volume at image-build time.
+RUN HERMES_HOME=/tmp/hermes-build /opt/hermes/.venv/bin/hermes webapp --build-only && \
+  test -f /opt/hermes/apps/desktop/dist-webapp/index.html && \
+  chmod -R a+rX /opt/hermes/apps/desktop/dist-webapp && \
+  rm -rf /tmp/hermes-build
+
 WORKDIR /opt/hermes-railway
 
 COPY admin ./admin
