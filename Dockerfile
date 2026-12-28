@@ -1,6 +1,6 @@
 FROM ghcr.io/astral-sh/uv:0.11.6-python3.13-trixie
 
-ARG HERMES_REF=v0.23.0
+ARG HERMES_REF=v1.0.6
 ARG HERMES_WEBUI_REF=v0.52.544
 
 ENV PYTHONUNBUFFERED=1 \
@@ -48,9 +48,26 @@ RUN git init . && \
 
 ENV npm_config_install_links=false
 
-RUN npm install --prefer-offline --no-audit && \
-  npx playwright install --with-deps chromium --only-shell && \
-  npm cache clean --force
+# From v1.0 the workspace installs with pnpm ONLY: package.json carries a
+# `preinstall` guard that reads the pin from pm/lock.json and exits unless the
+# user agent is exactly `pnpm/<pin>` (npm fails with that message, not EBADENGINE).
+# PNPM_VERSION is that pin, so the two move together with HERMES_REF.
+ARG PNPM_VERSION=12.15.0
+
+# pnpm comes from npm, NOT corepack: Node 26 no longer ships corepack (verified on
+# this deployment, Node 26.15.1). The global install runs from /tmp so the repo's
+# cwd preinstall guard cannot fire.
+#
+# Playwright is NOT a root dependency at v1.0.6 — it arrives via @playwright/test
+# inside the workspace packages, so `pnpm exec playwright` at the root dies with
+# "Command playwright not found" (the exact first failure of this build). It must
+# be resolved through a package that owns it; @hermes/root-tests is used here and
+# verified locally: `pnpm --filter @hermes/root-tests exec playwright --version`
+# -> 1.65.0, and the browser install downloads chromium-headless-shell cleanly.
+RUN cd /tmp && npm install -g pnpm@${PNPM_VERSION} && cd /opt/hermes && \
+  pnpm install --frozen-lockfile && \
+  pnpm --filter @hermes/root-tests exec playwright install --with-deps chromium --only-shell && \
+  pnpm store prune
 
 # Build the venv on Python 3.14. Upstream now supports ONLY 3.14, so every core
 # dependency is gated `; python_version >= '3.14'`; on a 3.13 venv NONE of them
