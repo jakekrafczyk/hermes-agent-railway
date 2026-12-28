@@ -1,6 +1,6 @@
 FROM ghcr.io/astral-sh/uv:0.11.6-python3.13-trixie
 
-ARG HERMES_REF=v1.0.6
+ARG HERMES_REF=v0.23.0
 ARG HERMES_WEBUI_REF=v0.52.544
 
 ENV PYTHONUNBUFFERED=1 \
@@ -48,23 +48,9 @@ RUN git init . && \
 
 ENV npm_config_install_links=false
 
-# From v1.0 the workspace installs with pnpm ONLY. package.json carries a
-# `preinstall` guard that reads the pin out of pm/lock.json and process.exit(1)s
-# unless the user agent is exactly `pnpm/<pin>` — so `npm install` does not fail
-# with EBADENGINE, it fails with the guard's own message. Diagnosed 2026-12-27
-# when the v1.0.6 build died here; the trap is a package-manager change, not a
-# Node-version problem. Pin the version from the tag (pm/lock.json ->
-# packages.pnpm.version = 12.15.0) so HERMES_REF and pnpm move together.
-ARG PNPM_VERSION=12.15.0
-
-# Install pnpm with npm, NOT corepack: Node 26 no longer ships corepack (verified
-# on this deployment's Node 26.15.1 — `command -v corepack` is empty), so
-# `corepack enable` would fail the build right after the guard problem was fixed.
-# The global install runs from /tmp so the repo's cwd preinstall guard cannot fire.
-RUN cd /tmp && npm install -g pnpm@${PNPM_VERSION} && cd /opt/hermes && \
-  pnpm install --frozen-lockfile && \
-  pnpm exec playwright install --with-deps chromium --only-shell && \
-  pnpm store prune
+RUN npm install --prefer-offline --no-audit && \
+  npx playwright install --with-deps chromium --only-shell && \
+  npm cache clean --force
 
 # Build the venv on Python 3.14. Upstream now supports ONLY 3.14, so every core
 # dependency is gated `; python_version >= '3.14'`; on a 3.13 venv NONE of them
