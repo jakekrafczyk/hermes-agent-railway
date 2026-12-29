@@ -21,6 +21,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from .proxy import (
     PROXY_METHODS,
+    _apply_upstream_headers,
     _filter_response_headers,
     filter_upstream_request_headers,
 )
@@ -140,12 +141,13 @@ async def dashboard_http_proxy(request: Request) -> Response:
         finally:
             await upstream.aclose()
 
-    return StreamingResponse(
+    resp = StreamingResponse(
         body_iter(),
         status_code=upstream.status_code,
-        headers=dict(_filter_response_headers(upstream.headers)),
         media_type=upstream.headers.get("content-type"),
     )
+    _apply_upstream_headers(resp, upstream.headers)
+    return resp
 
 
 async def dashboard_ws_proxy(websocket: WebSocket) -> None:

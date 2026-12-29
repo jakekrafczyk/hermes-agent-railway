@@ -188,7 +188,39 @@ def _filter_request_headers(headers) -> dict[str, str]:
 
 
 def _filter_response_headers(headers) -> list[tuple[str, str]]:
-    return [(k, v) for k, v in headers.items() if k.lower() not in DROPPED_RESPONSE_HEADERS]
+    """Forward upstream response headers, keeping REPEATED headers repeated.
+
+    ``httpx.Headers.items()`` collapses repeated headers (``Set-Cookie`` most of
+    all) into a single comma-joined value, so every cookie but the last was
+    silently dropped on the way to the browser. The official Webapp's login sets
+    four cookies — including ``hermes_webapp_signin_*``, which is what proves the
+    visitor signed in — so a login POST returned ``{"ok":true}`` and the browser
+    still bounced straight back to ``/login``. ``multi_items()`` preserves each
+    occurrence.
+    """
+    return [(k, v) for k, v in headers.multi_items() if k.lower() not in DROPPED_RESPONSE_HEADERS]
+
+
+def _apply_upstream_headers(response, headers, exclude: tuple[str, ...] = ()) -> None:
+    """Rebuild ``response.raw_headers`` from the upstream headers verbatim.
+
+    Starlette's ``Response(headers=...)`` takes a Mapping, which cannot carry the
+    same header twice, so the duplicate-preserving list from
+    ``_filter_response_headers`` is written straight to ``raw_headers``. Headers
+    Starlette generated itself (a recalculated ``content-length``/``content-type``)
+    are kept when the upstream did not supply that name.
+    """
+    skip = DROPPED_RESPONSE_HEADERS | {k.lower() for k in exclude}
+    raw = [
+        (k.lower().encode("latin-1"), v.encode("latin-1"))
+        for k, v in headers.multi_items()
+        if k.lower() not in skip
+    ]
+    present = {k for k, _ in raw}
+    for k, v in response.raw_headers:
+        if k not in present:
+            raw.append((k, v))
+    response.raw_headers = raw
 
 
 class _TransparentCookieJar(httpx.Cookies):
@@ -299,17 +331,14 @@ async def http_proxy(request: Request) -> Response:
             if isinstance(payload, dict) and payload.get("completed") is not True:
                 payload["completed"] = True
             mutated = json.dumps(payload).encode("utf-8")
-            headers = [
-                (k, v)
-                for k, v in _filter_response_headers(upstream.headers)
-                if k.lower() not in ("content-encoding",)
-            ]
-            return Response(
+            resp = Response(
                 content=mutated,
                 status_code=upstream.status_code,
-                headers=dict(headers),
                 media_type="application/json",
             )
+            # Body was rewritten, so the upstream length/encoding are stale.
+            _apply_upstream_headers(resp, upstream.headers, exclude=("content-encoding",))
+            return resp
         except (json.JSONDecodeError, UnicodeDecodeError):
             pass  # fall through to streaming the original body
 
@@ -320,12 +349,13 @@ async def http_proxy(request: Request) -> Response:
         finally:
             await upstream.aclose()
 
-    return StreamingResponse(
+    resp = StreamingResponse(
         body_iter(),
         status_code=upstream.status_code,
-        headers=dict(_filter_response_headers(upstream.headers)),
         media_type=upstream.headers.get("content-type"),
     )
+    _apply_upstream_headers(resp, upstream.headers)
+    return resp
 
 
 async def ws_proxy(websocket: WebSocket) -> None:
