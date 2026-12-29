@@ -368,6 +368,29 @@ if [ "${START_GATEWAY:-false}" = "true" ]; then
   fi
   echo $! > "${GATEWAY_PID_FILE}"
   echo "Gateway PID: $(cat "${GATEWAY_PID_FILE}") (logs at ${GATEWAY_LOG})"
+
+  # Arm the gateway supervisor HERE, not only from the gateway itself.
+  # sitecustomize spawns it when a gateway reaches startup, which means a gateway
+  # that dies BEFORE startup never arms its own rescuer: the launch above is a
+  # single attempt with no retry, so one transient failure (observed 2026-12-29:
+  # "install state is not writable" on the freshly rebuilt install tree) leaves
+  # every messaging profile dark and cron stopped while the container still
+  # reports healthy. The supervisor self-guards on a lockfile, so a later
+  # sitecustomize spawn is a harmless no-op.
+  if [ -f "${HERMES_HOME}/scripts/gateway-supervisor.sh" ]; then
+    # Same identity as the gateway itself: as root the supervisor would respawn
+    # the gateway as root and leave root-owned files across the volume.
+    if [ "$(id -u)" = "0" ]; then
+      setsid gosu hermes /bin/bash "${HERMES_HOME}/scripts/gateway-supervisor.sh" \
+        > /dev/null 2>&1 < /dev/null &
+    else
+      setsid /bin/bash "${HERMES_HOME}/scripts/gateway-supervisor.sh" \
+        > /dev/null 2>&1 < /dev/null &
+    fi
+    echo "[entrypoint] gateway supervisor armed at boot (${HERMES_HOME}/scripts/gateway-supervisor.sh)"
+  else
+    echo "[entrypoint] WARNING: gateway-supervisor.sh not found — a failed gateway launch will NOT self-heal"
+  fi
 fi
 
 WEBUI_LOG="${HERMES_HOME}/logs/webui.log"
@@ -403,11 +426,27 @@ start_webui_watchdog() {
   done
 }
 
+# The community WebUI holds 127.0.0.1:9120 (HERMES_WEBUI_PORT), which is exactly the
+# port the official first-party Webapp binds (`webapp.port` default 9120). Swapping
+# the front-end therefore needs this process gone — and it must be gone for GOOD:
+# the watchdog below respawns it within 2 s of any kill, so `pkill` alone can never
+# free the port. Set HERMES_WEBUI_ENABLED=0 as a service variable to retire it; the
+# default (1) keeps today's behaviour exactly.
+WEBUI_ENABLED="${HERMES_WEBUI_ENABLED:-1}"
+
 if [ "$(id -u)" = "0" ]; then
   chown -R hermes:hermes "${HERMES_HOME}" /opt/hermes-railway 2>/dev/null || true
-  start_webui_watchdog hermes &
+  if [ "${WEBUI_ENABLED}" = "1" ]; then
+    start_webui_watchdog hermes &
+  else
+    echo "[entrypoint] HERMES_WEBUI_ENABLED=0 — community WebUI NOT started; port ${HERMES_WEBUI_PORT} left free"
+  fi
   exec gosu hermes "${HERMES_PY}" -m uvicorn admin.app:app --host 0.0.0.0 --port "${PORT}"
 fi
 
-start_webui_watchdog "" &
+if [ "${WEBUI_ENABLED}" = "1" ]; then
+  start_webui_watchdog "" &
+else
+  echo "[entrypoint] HERMES_WEBUI_ENABLED=0 — community WebUI NOT started; port ${HERMES_WEBUI_PORT} left free"
+fi
 exec "${HERMES_PY}" -m uvicorn admin.app:app --host 0.0.0.0 --port "${PORT}"
