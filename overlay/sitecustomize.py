@@ -1305,6 +1305,151 @@ def _install_webui_model_dropdown_extension() -> None:
 _install_webui_model_dropdown_extension()
 
 # =============================================================================
+# WEBUI STALE PERSISTENCE HANDLE FIX (added 2026-12-29)
+# =============================================================================
+# hermes-webui caches one AIAgent per session. That agent BORROWS its persistence
+# handle from the SessionDB it was built with — agent_init.py does
+# ``persistence = stand_in_interface(session_db)`` i.e. ``session_db._store`` —
+# and nothing ever re-derives it. ``api.streaming._adopt_session_db_for_cached_agent``
+# swaps ``agent._session_db`` to a fresh SessionDB when the cached one was closed,
+# but leaves ``agent.persistence`` pointing at the OLD, now-closed handle. The next
+# turn then dies at durable turn-lease admission:
+#   persistence_assembly.py:103  RuntimeError: persistence handle used after close
+# (seen 2026-12-29 on session fdcd9f468934: one user message lost, and the session
+# stays poisoned because the closed handle is never refreshed — only evicting the
+# agent or restarting the server clears it).
+# Fix: wrap the adopt helper so a swapped-in SessionDB also refreshes
+# ``agent.persistence`` from the new handle. A no-op when nothing was swapped, so
+# it stays correct if upstream ever adopts the new DB itself.
+def _install_webui_persistence_refresh() -> None:
+    try:
+        import importlib.abc as _iab
+    except Exception:
+        return
+    try:
+        import sys as _sys
+    except Exception:
+        return
+
+    _TARGET_MODULE = "api.streaming"
+
+    if getattr(_sys, "_hermes_webui_persistence_refresh_installed", False):
+        return
+
+    class _WebuiPersistenceRefreshFinder(_iab.MetaPathFinder):
+        """Wrap the real loader for `api.streaming` and patch the adopt helper
+        once the module has executed. Delegates every other import normally."""
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != _TARGET_MODULE:
+                return None
+            try:
+                for finder in _sys.meta_path:
+                    if finder is self:
+                        continue
+                    spec = None
+                    try:
+                        spec = finder.find_spec(fullname, path, target)
+                    except Exception:
+                        spec = None
+                    if spec is not None:
+                        return self._wrap_spec(spec)
+            except Exception:
+                pass
+            return None
+
+        @staticmethod
+        def _wrap_spec(spec):
+            loader = getattr(spec, "loader", None)
+            orig_exec = getattr(loader, "exec_module", None) if loader is not None else None
+            if orig_exec is None:
+                return spec
+
+            def _exec_then_patch(module):
+                orig_exec(module)
+                try:
+                    # ---- fix A: the liveness probe -------------------------------
+                    # ``_session_db_is_open`` tests ``session_db._conn``, an attribute
+                    # today's SessionDB no longer has (it holds a Persistence handle in
+                    # ``_store``). The probe therefore answers False for every live DB,
+                    # so the WebUI closes handles it means to keep and rotates the
+                    # SessionDB on every reuse — the FD churn PR #1421 fixed, plus the
+                    # borrowed agent handle going stale. Probe ``_store`` instead.
+                    _orig_is_open = getattr(module, "_session_db_is_open", None)
+                    if callable(_orig_is_open) and not getattr(_orig_is_open, "_hermes_store_probe", False):
+                        _MISSING = object()
+
+                        def _is_open_with_store_probe(session_db, _orig=_orig_is_open, _missing=_MISSING):
+                            try:
+                                if session_db is None:
+                                    return False
+                                store = getattr(session_db, "_store", _missing)
+                                if store is not _missing:
+                                    if store is None:
+                                        return False
+                                    release = getattr(store, "_release", _missing)
+                                    if release is _missing:
+                                        return True
+                                    return release is not None
+                            except Exception:
+                                pass
+                            return bool(_orig(session_db))
+
+                        _is_open_with_store_probe._hermes_store_probe = True
+                        module._session_db_is_open = _is_open_with_store_probe
+
+                    # ---- fix B: refresh the borrowed handle on a real swap --------
+                    _orig_adopt = getattr(module, "_adopt_session_db_for_cached_agent", None)
+                    if not callable(_orig_adopt) or getattr(_orig_adopt, "_hermes_persistence_refresh", False):
+                        return
+
+                    def _adopt_and_refresh(agent, new_session_db, _orig=_orig_adopt):
+                        existing = getattr(agent, "_session_db", None) if agent is not None else None
+                        result = _orig(agent, new_session_db)
+                        try:
+                            # Only when the helper really swapped in another DB:
+                            # then the borrowed handle is stale and must follow it.
+                            if agent is not None and existing is not result and result is not None:
+                                handle = getattr(result, "_store", None)
+                                if handle is not None and getattr(agent, "persistence", None) is not None:
+                                    agent.persistence = handle
+                                    try:
+                                        import sys as _s
+                                        print(
+                                            "[hermes-sitecustomize] webui persistence handle "
+                                            "refreshed after SessionDB adopt",
+                                            file=_s.stderr, flush=True,
+                                        )
+                                    except Exception:
+                                        pass
+                        except Exception:
+                            pass
+                        return result
+
+                    _adopt_and_refresh._hermes_persistence_refresh = True
+                    module._adopt_session_db_for_cached_agent = _adopt_and_refresh
+                except Exception:
+                    pass
+
+            try:
+                loader.exec_module = _exec_then_patch
+            except Exception:
+                pass
+            return spec
+
+    try:
+        _sys.meta_path.insert(0, _WebuiPersistenceRefreshFinder())
+        _sys._hermes_webui_persistence_refresh_installed = True
+    except Exception:
+        pass
+
+
+try:
+    _install_webui_persistence_refresh()
+except Exception:
+    pass
+
+# =============================================================================
 # KANBAN MODULE-SPLIT COMPAT ALIASES (2026-10-13)
 # =============================================================================
 # Symptom: a WebUI (or any older consumer) calling the Agent's kanban helpers as
@@ -1792,5 +1937,122 @@ def _install_path_guard() -> None:
 
 try:
     _install_path_guard()
+except Exception:
+    pass
+
+# =============================================================================
+# LOCAL STT — PyAV 19 + faster-whisper 1.2.1 DECODE BREAK (added 2026-12-30)
+# =============================================================================
+# SYMPTOM: every inbound voice message arrives untranscribed —
+#   "Local transcription failed: open() got an unexpected keyword argument
+#    'metadata_errors'"  (speech/transcription/transcriber.py -> _transcribe_local)
+# CAUSE (confirmed): faster-whisper 1.2.1's ``faster_whisper.audio.decode_audio``
+# calls ``av.open(input_file, mode="r", metadata_errors="ignore")``. PyAV 19.1.0
+# removed that kwarg, so ANY file-path transcription raises TypeError before a
+# single audio frame is decoded. faster-whisper 1.2.1 is the newest release, so
+# there is no upstream version that fixes it, and pinning av<19 would drag the
+# whole image back.
+# FIX: wrap ``decode_audio`` so the unsupported kwarg is stripped from ``av.open``
+# for the duration of the call. Audio decoding, resampling and channel mixing are
+# untouched (the wrapper delegates to the original function). numpy input, which
+# bypasses decode_audio entirely, is unaffected.
+# INSTALL IS LAZY: a ``sys.meta_path`` finder patches ``faster_whisper.audio``
+# only when something actually imports it, so processes that never load whisper
+# (cron, CLI one-shots, Buzz adapter) pay nothing.
+# DELETE THIS BLOCK once the image ships an av/faster-whisper pair that agrees.
+
+
+def _install_local_stt_decode_compat() -> None:
+    import importlib.abc
+    import sys
+    import threading
+
+    if getattr(sys, "_hermes_stt_decode_compat", False):
+        return
+    sys._hermes_stt_decode_compat = True
+
+    lock = threading.RLock()
+
+    def _av_rejects_metadata_errors() -> bool:
+        # An unexpected kwarg raises TypeError before any I/O, so a missing path is
+        # a safe signature probe; a FileNotFoundError means the kwarg was accepted.
+        try:
+            import av
+        except Exception:
+            return False
+        try:
+            av.open("/hermes-nonexistent-signature-probe", metadata_errors="ignore")
+        except TypeError as exc:
+            return "metadata_errors" in str(exc)
+        except Exception:
+            return False
+        return False
+
+    def _patch_audio_module(module) -> None:
+        original = getattr(module, "decode_audio", None)
+        if original is None or getattr(original, "_hermes_metadata_errors_shim", False):
+            return
+        if not _av_rejects_metadata_errors():
+            return  # this PyAV still understands the kwarg — leave faster-whisper alone
+
+        def decode_audio(input_file, sampling_rate=16000, **kwargs):
+            import av
+
+            with lock:
+                real_open = av.open
+
+                def _open(*a, **kw):
+                    kw.pop("metadata_errors", None)
+                    return real_open(*a, **kw)
+
+                av.open = _open
+                try:
+                    return original(input_file, sampling_rate=sampling_rate, **kwargs)
+                finally:
+                    av.open = real_open
+
+        decode_audio._hermes_metadata_errors_shim = True
+        module.decode_audio = decode_audio
+        # ``faster_whisper.transcribe`` does ``from faster_whisper.audio import
+        # decode_audio`` at import time and keeps its own reference.
+        transcribe_mod = sys.modules.get("faster_whisper.transcribe")
+        if transcribe_mod is not None:
+            transcribe_mod.decode_audio = decode_audio
+
+    class _Finder(importlib.abc.MetaPathFinder):
+        TARGET = "faster_whisper.audio"
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != self.TARGET:
+                return None
+            for finder in sys.meta_path:
+                if finder is self:
+                    continue
+                try:
+                    spec = finder.find_spec(fullname, path, target)
+                except Exception:
+                    spec = None
+                if spec is None or spec.loader is None:
+                    continue
+                exec_module = getattr(spec.loader, "exec_module", None)
+                if exec_module is None:
+                    return spec
+
+                def _patched_exec_module(module, _exec=exec_module):
+                    _exec(module)
+                    try:
+                        _patch_audio_module(module)
+                    except Exception:
+                        pass
+
+                spec.loader.exec_module = _patched_exec_module
+                return spec
+            return None
+
+    sys.meta_path.insert(0, _Finder())
+
+
+try:
+    _install_local_stt_decode_compat()
 except Exception:
     pass
