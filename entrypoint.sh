@@ -377,6 +377,14 @@ if [ "${START_GATEWAY:-false}" = "true" ]; then
   # every messaging profile dark and cron stopped while the container still
   # reports healthy. The supervisor self-guards on a lockfile, so a later
   # sitecustomize spawn is a harmless no-op.
+  #
+  # Clear a lock directory left behind by the PREVIOUS container first. The lock
+  # is mkdir-based and its removal rides an EXIT trap a SIGKILL never runs, so at
+  # boot it is only ~a minute old — the supervisor's `find -mmin +2` staleness test
+  # calls it fresh and the freshly armed instance exits 0 with no log line, leaving
+  # the gateway unguarded while the entrypoint reports it armed. Safe by
+  # construction: no supervisor can be alive while the entrypoint is running.
+  rm -rf "${HERMES_HOME}/.gateway_supervisor.lock"
   if [ -f "${HERMES_HOME}/scripts/gateway-supervisor.sh" ]; then
     # Same identity as the gateway itself: as root the supervisor would respawn
     # the gateway as root and leave root-owned files across the volume.

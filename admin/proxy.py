@@ -171,8 +171,16 @@ def filter_upstream_request_headers(
         k: v for k, v in headers.items() if k.lower() not in DROPPED_REQUEST_HEADERS
     }
     upstream["host"] = f"{upstream_host}:{upstream_port}"
+    # Rewrite a CLIENT-SENT Origin to the loopback target so hermes-webui's same-origin checks
+    # still pass through the proxy — but never FABRICATE one. The gateway Webapp's own-origin
+    # guard (dashboard_auth.request_utils.cookie_origin_is_allowed) compares a present Origin
+    # against webapp.public_url, so a request that carried none (a native client such as
+    # Hermes Mobile) was handed a loopback Origin it never sent and refused with 403 on every
+    # cookie-authenticated write — the socket-ticket POST that opens the app's session.
+    client_sent_origin = any(k.lower() == "origin" for k in upstream)
     upstream = {k: v for k, v in upstream.items() if k.lower() != "origin"}
-    upstream["origin"] = f"http://{upstream_host}:{upstream_port}"
+    if client_sent_origin:
+        upstream["origin"] = f"http://{upstream_host}:{upstream_port}"
     if forwarded_prefix:
         upstream["x-forwarded-prefix"] = forwarded_prefix
     return upstream
